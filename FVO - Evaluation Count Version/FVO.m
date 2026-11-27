@@ -1,282 +1,197 @@
-function [BestValue, BestPosition, Convergence] = FVO(N, MaxFEs, lb, ub, dim, fobj)
-
-validate_inputs(N, MaxFEs, lb, ub, dim, fobj);
-
+function [BestValue, Xbest, Conv] = FVO(N, T, lb, ub, dim, Fun)
+% Evaluation-budget implementation used in the revised FVO study.
+N0 = max(6, min(round(N), T));
 if isscalar(lb), lb = lb * ones(1, dim); end
 if isscalar(ub), ub = ub * ones(1, dim); end
 lb = reshape(lb, 1, dim);
 ub = reshape(ub, 1, dim);
 span = ub - lb;
-
-N0 = round(N);
+span(span <= 0) = 1;
 N = N0;
 Nmin = max(4, ceil(sqrt(N0)));
-X = fvo_population_init(N, dim, lb, ub);
-fitness = inf(N, 1);
-Convergence = inf(1, MaxFEs);
+X = vfpo_pi_init(N, dim, lb, ub);
+fit = inf(N, 1);
+Conv = inf(1, T);
 BestValue = inf;
-BestPosition = X(1, :);
+Xbest = X(1, :);
 fe = 0;
-
 for i = 1:N
-    fitness(i) = fobj(X(i, :));
+    fit(i) = Fun(X(i, :));
     fe = fe + 1;
-    if fitness(i) < BestValue
-        BestValue = fitness(i);
-        BestPosition = X(i, :);
+    if fit(i) < BestValue
+        BestValue = fit(i);
+        Xbest = X(i, :);
     end
-    Convergence(fe) = BestValue;
+    Conv(fe) = BestValue;
 end
-
 archiveX = zeros(0, dim);
-memorySize = ceil(sqrt(N0));
-memoryF = ones(memorySize, 1) / 2;
-memoryA = ones(memorySize, 1) / sqrt(dim);
-memoryIndex = 1;
-directionSign = ones(1, dim);
-
-while fe < MaxFEs
-    [fitness, order] = sort(fitness, 'ascend');
+archiveCap = N0;
+H = ceil(sqrt(N0));
+memF = ones(H, 1) / 2;
+memA = ones(H, 1) / sqrt(dim);
+memPos = 1;
+axisPhase = ones(1, dim);
+while fe < T
+    [fit, order] = sort(fit, 'ascend');
     X = X(order, :);
-    if fitness(1) < BestValue
-        BestValue = fitness(1);
-        BestPosition = X(1, :);
+    if fit(1) < BestValue
+        BestValue = fit(1);
+        Xbest = X(1, :);
     end
-
-    eliteCount = max(2, ceil(sqrt(N)));
-
-    qualityFitness = (fitness - fitness(1)) ./ ...
-        (fitness(end) - fitness(1) + eps);
-    qualityRank = (0:N-1)' ./ max(1, N - 1);
-    contrast = (median(fitness) - fitness(1)) / ...
-        (fitness(end) - fitness(1) + eps);
-    quality = contrast * qualityFitness + (1 - contrast) * qualityRank;
-    refractiveIndex = 1 + (1 - quality);
-
-    focusWeights = refractiveIndex(1:eliteCount) .^ 2;
-    focusCenter = (focusWeights' * X(1:eliteCount, :)) ./ ...
-        (sum(focusWeights) + eps);
-
-    referencePool = [X; archiveX];
-    trialX = X;
-    trialFitness = fitness;
-    successfulF = [];
-    successfulA = [];
-    fitnessGains = [];
-
+    bestBefore = BestValue;
+    pCount = max(2, ceil(sqrt(N)));
+    qf = (fit - fit(1)) ./ (fit(end) - fit(1) + eps);
+    qr = (0:N-1)' ./ max(1, N - 1);
+    contrast = (median(fit) - fit(1)) / (fit(end) - fit(1) + eps);
+    q = contrast * qf + (1 - contrast) * qr;
+    nref = 1 + (1 - q);
+    cw = nref(1:pCount) .^ 2;
+    caustic = (cw' * X(1:pCount, :)) ./ (sum(cw) + eps);
+    memoryX = [X; archiveX];
+    newX = X;
+    newFit = fit;
+    goodF = [];
+    goodA = [];
+    goodD = [];
     for i = 1:N
-        if fe >= MaxFEs, break; end
-
-        memorySlot = randi(memorySize);
-        samplingWidth = 1 / sqrt(N0);
-
-        propagationScale = memoryF(memorySlot) + ...
-            samplingWidth * tan(pi * (rand - 0.5));
-        retryCount = 0;
-        while propagationScale <= 0 && retryCount < memorySize
-            propagationScale = memoryF(memorySlot) + ...
-                samplingWidth * tan(pi * (rand - 0.5));
-            retryCount = retryCount + 1;
+        if fe >= T, break; end
+        m = randi(H);
+        width = 1 / sqrt(N0);
+        F = memF(m) + width * tan(pi * (rand - 0.5));
+        guard = 0;
+        while F <= 0 && guard < H
+            F = memF(m) + width * tan(pi * (rand - 0.5));
+            guard = guard + 1;
         end
-        propagationScale = min(1, max(samplingWidth, propagationScale));
-
-        apertureRatio = memoryA(memorySlot) + samplingWidth * randn;
-        apertureRatio = min(1, max(1 / dim, apertureRatio));
-
-        eliteIndex = randi(eliteCount);
-        populationIndex = randi(N);
-        while populationIndex == i && N > 1
-            populationIndex = randi(N);
+        F = min(1, max(width, F));
+        A = memA(m) + width * randn;
+        A = min(1, max(1 / dim, A));
+        p = randi(pCount);
+        r1 = randi(N);
+        while r1 == i && N > 1
+            r1 = randi(N);
         end
-        referenceIndex = randi(size(referencePool, 1));
-
-        pathA = X(populationIndex, :) - X(i, :);
-        pathB = X(i, :) - referencePool(referenceIndex, :);
-        opticalLengthA = refractiveIndex(i) * norm(pathA ./ span);
-        opticalLengthB = refractiveIndex(i) * norm(pathB ./ span);
-        qualityWeight = quality(i) * rand;
-        normalizedOPD = abs(opticalLengthA - opticalLengthB) / ...
-            (opticalLengthA + opticalLengthB + eps);
-        phaseConsistency = cos(2 * pi * normalizedOPD);
-
-        guide = (1 - qualityWeight) * (X(eliteIndex, :) - X(i, :)) + ...
-            qualityWeight * (focusCenter - X(i, :));
-        axialConsistency = max(0, dot(pathA - pathB, guide) / ...
-            ((norm(pathA - pathB) + eps) * (norm(guide) + eps)));
-        visibility = max(0, 1 - dim * normalizedOPD)^2 * axialConsistency;
-        phaseCandidate = qualityWeight^2 * max(0, phaseConsistency) * ...
-            visibility * (pathA - pathB);
-        projection = dot(phaseCandidate, guide) / ...
-            (dot(guide, guide) + eps);
-        if projection <= 0
-            phaseCorrection = zeros(1, dim);
-        else
-            phaseCorrection = min(1, projection) * guide;
+        r2 = randi(size(memoryX, 1));
+        a = X(r1, :) - X(i, :);
+        b = X(i, :) - memoryX(r2, :);
+        C = q(i) * rand;
+        guide = (1 - C) * (X(p, :) - X(i, :)) + C * (caustic - X(i, :));
+        fringe = a + b;
+        ray = F * (guide + fringe);
+        rayNorm = norm(ray);
+        limit = norm(span);
+        if rayNorm > limit
+            ray = ray * (limit / (rayNorm + eps));
         end
-
-        interference = pathA + pathB + phaseCorrection;
-        propagationIncrement = propagationScale * (guide + interference);
-        incrementNorm = norm(propagationIncrement);
-        incrementLimit = norm(span);
-        if incrementNorm > incrementLimit
-            propagationIncrement = propagationIncrement * ...
-                (incrementLimit / (incrementNorm + eps));
-        end
-
-        apertureMask = rand(1, dim) < apertureRatio;
-        apertureMask(randi(dim)) = true;
-        candidate = X(i, :);
-        candidate(apertureMask) = candidate(apertureMask) + ...
-            propagationIncrement(apertureMask);
-        candidate = min(max(candidate, lb), ub);
-
-        candidateFitness = fobj(candidate);
+        pass = rand(1, dim) < A;
+        pass(randi(dim)) = true;
+        z = X(i, :);
+        z(pass) = z(pass) + ray(pass);
+        z = min(max(z, lb), ub);
+        fz = Fun(z);
         fe = fe + 1;
-        if candidateFitness < fitness(i)
-            trialX(i, :) = candidate;
-            trialFitness(i) = candidateFitness;
-            archiveX = [archiveX; X(i, :)];
-            gain = fitness(i) - candidateFitness;
-            successfulF = [successfulF; propagationScale];
-            successfulA = [successfulA; apertureRatio];
-            fitnessGains = [fitnessGains; gain];
-            if candidateFitness < BestValue
-                BestValue = candidateFitness;
-                BestPosition = candidate;
+        if fz < fit(i)
+            newX(i, :) = z;
+            newFit(i) = fz;
+            archiveX = [archiveX; X(i, :)]; %#ok<AGROW>
+            gain = fit(i) - fz;
+            goodF = [goodF; F]; %#ok<AGROW>
+            goodA = [goodA; A]; %#ok<AGROW>
+            goodD = [goodD; gain]; %#ok<AGROW>
+            if fz < BestValue
+                BestValue = fz;
+                Xbest = z;
             end
         end
-        Convergence(fe) = BestValue;
+        Conv(fe) = BestValue;
     end
-
-    X = trialX;
-    fitness = trialFitness;
-
-    if fe < MaxFEs
-        [fitness, order] = sort(fitness, 'ascend');
+    X = newX;
+    fit = newFit;
+    if fe < T
+        [fit, order] = sort(fit, 'ascend');
         X = X(order, :);
-        localCount = min(eliteCount, N);
-        localFocusCenter = mean(X(1:localCount, :), 1);
-        localAperture = median(abs(X(1:localCount, :) - ...
-            localFocusCenter), 1);
-        cooling = sqrt(max(0, 1 - fe / MaxFEs));
-        localAperture = max(localAperture * cooling, ...
-            span / max(MaxFEs, dim));
-
-        if isempty(fitnessGains)
-            selectedDimension = mod(fe, dim) + 1;
-            variationalSign = directionSign(selectedDimension);
+        localCount = min(pCount, N);
+        localCaustic = mean(X(1:localCount, :), 1);
+        aperture = median(abs(X(1:localCount, :) - localCaustic), 1);
+        aperture = max(aperture * sqrt(max(0, 1 - fe / max(1, T))), span / max(T, dim));
+        if isempty(goodD)
+            j = mod(fe, dim) + 1;
+            bendSign = axisPhase(j);
         else
-            effectiveRays = sum(fitnessGains)^2 / ...
-                (sum(fitnessGains .^ 2) + eps);
-            [~, selectedDimension] = max(localAperture ./ span);
-            if effectiveRays >= sqrt(eliteCount)
-                variationalSign = sign(localFocusCenter(selectedDimension) - ...
-                    BestPosition(selectedDimension));
-                if variationalSign == 0, variationalSign = 1; end
+            coherentRays = (sum(goodD) ^ 2) / (sum(goodD .^ 2) + eps);
+            [~, j] = max(aperture ./ span);
+            if coherentRays >= sqrt(pCount)
+                bendSign = sign(localCaustic(j) - Xbest(j));
+                if bendSign == 0
+                    bendSign = 1;
+                end
             else
-                selectedDimension = mod(fe, dim) + 1;
-                variationalSign = 2 * (rand < 0.5) - 1;
+                j = mod(fe, dim) + 1;
+                bendSign = 2 * (rand < 0.5) - 1;
             end
         end
-
-        candidate = BestPosition;
-        candidate(selectedDimension) = candidate(selectedDimension) + ...
-            variationalSign * localAperture(selectedDimension);
-        candidate = min(max(candidate, lb), ub);
-        candidateFitness = fobj(candidate);
+        z = Xbest;
+        z(j) = z(j) + bendSign * aperture(j);
+        z = min(max(z, lb), ub);
+        fz = Fun(z);
         fe = fe + 1;
-
-        if candidateFitness < fitness(1)
-            X(1, :) = candidate;
-            fitness(1) = candidateFitness;
-            BestValue = candidateFitness;
-            BestPosition = candidate;
-            directionSign(selectedDimension) = variationalSign;
+        if fz < fit(1)
+            X(1, :) = z;
+            fit(1) = fz;
+            BestValue = fz;
+            Xbest = z;
+            axisPhase(j) = bendSign;
         else
-            directionSign(selectedDimension) = -variationalSign;
+            axisPhase(j) = -bendSign;
         end
-        Convergence(fe) = BestValue;
+        Conv(fe) = BestValue;
     end
-
-    if ~isempty(fitnessGains)
-        gainWeights = fitnessGains / (sum(fitnessGains) + eps);
-        effectiveRays = sum(fitnessGains)^2 / ...
-            (sum(fitnessGains .^ 2) + eps);
-        if effectiveRays >= sqrt(eliteCount)
-            memoryF(memoryIndex) = sum(gainWeights .* successfulF .^ 2) / ...
-                (sum(gainWeights .* successfulF) + eps);
+    if ~isempty(goodD)
+        w = goodD / (sum(goodD) + eps);
+        coherentRays = (sum(goodD) ^ 2) / (sum(goodD .^ 2) + eps);
+        if coherentRays >= sqrt(pCount)
+            memF(memPos) = sum(w .* goodF .^ 2) / (sum(w .* goodF) + eps);
         else
-            memoryF(memoryIndex) = sum(gainWeights .* successfulF);
+            memF(memPos) = sum(w .* goodF);
         end
-        memoryA(memoryIndex) = sum(gainWeights .* successfulA .^ 2) / ...
-            (sum(gainWeights .* successfulA) + eps);
+        memA(memPos) = sum(w .* goodA .^ 2) / (sum(w .* goodA) + eps);
+        memPos = memPos + 1;
+        if memPos > H, memPos = 1; end
     else
-        populationSpread = median(std(X, 0, 1) ./ span);
-        if populationSpread > 1 / sqrt(dim)
-            memoryA(memoryIndex) = 1 / sqrt(2);
+        spreadState = median(std(X, 0, 1) ./ span);
+        if spreadState > 1 / sqrt(dim)
+            memA(memPos) = 1 / sqrt(2);
         else
-            memoryA(memoryIndex) = 1 / sqrt(dim);
+            memA(memPos) = 1 / sqrt(dim);
         end
-        memoryF(memoryIndex) = median(memoryF);
+        memF(memPos) = median(memF);
+        memPos = memPos + 1;
+        if memPos > H, memPos = 1; end
     end
-    memoryIndex = memoryIndex + 1;
-    if memoryIndex > memorySize, memoryIndex = 1; end
-
-    targetPopulation = max(Nmin, round(N0 - (N0 - Nmin) * ...
-        fe / MaxFEs));
-    if N > targetPopulation
-        [fitness, order] = sort(fitness, 'ascend');
+    planN = max(Nmin, round(N0 - (N0 - Nmin) * fe / max(1, T)));
+    if N > planN
+        [fit, order] = sort(fit, 'ascend');
         X = X(order, :);
-        N = targetPopulation;
+        N = planN;
         X = X(1:N, :);
-        fitness = fitness(1:N);
+        fit = fit(1:N);
     end
-
-    archiveCapacity = max(N, N0);
-    if size(archiveX, 1) > archiveCapacity
-        retained = randperm(size(archiveX, 1), archiveCapacity);
-        archiveX = archiveX(retained, :);
+    archiveCap = max(N, N0);
+    if size(archiveX, 1) > archiveCap
+        keep = randperm(size(archiveX, 1), archiveCap);
+        archiveX = archiveX(keep, :);
     end
 end
-
-Convergence(fe+1:end) = BestValue;
+Conv(fe+1:end) = BestValue;
 end
 
-function X = fvo_population_init(N, dim, lb, ub)
-cloudSize = max(N, N * ceil(sqrt(N)));
-cloud = rand(cloudSize, dim);
+function X = vfpo_pi_init(N, dim, lb, ub)
+cloudN = max(N, N * ceil(sqrt(N)));
+cloud = rand(cloudN, dim);
 try
-    [~, centers] = kmeans(cloud, N, 'MaxIter', 20, ...
-        'Replicates', 1, 'Display', 'off');
+    [~, centers] = kmeans(cloud, N, 'MaxIter', 20, 'Replicates', 1, 'Display', 'off');
 catch
     centers = rand(N, dim);
 end
 X = lb + centers .* (ub - lb);
-end
-
-function validate_inputs(N, MaxFEs, lb, ub, dim, fobj)
-validateattributes(N, {'numeric'}, ...
-    {'scalar', 'real', 'finite', 'integer', '>=', 6}, mfilename, 'N');
-validateattributes(MaxFEs, {'numeric'}, ...
-    {'scalar', 'real', 'finite', 'integer', '>=', N}, ...
-    mfilename, 'MaxFEs');
-validateattributes(dim, {'numeric'}, ...
-    {'scalar', 'real', 'finite', 'integer', 'positive'}, mfilename, 'dim');
-if ~isa(fobj, 'function_handle')
-    error('FVO:InvalidObjective', 'fobj must be a function handle.');
-end
-if ~(isscalar(lb) || numel(lb) == dim) || ...
-        ~(isscalar(ub) || numel(ub) == dim)
-    error('FVO:InvalidBounds', ...
-        'Each bound must be scalar or contain dim elements.');
-end
-lbCheck = lb(:);
-ubCheck = ub(:);
-if isscalar(lbCheck), lbCheck = repmat(lbCheck, dim, 1); end
-if isscalar(ubCheck), ubCheck = repmat(ubCheck, dim, 1); end
-if any(~isfinite(lbCheck)) || any(~isfinite(ubCheck)) || ...
-        any(ubCheck <= lbCheck)
-    error('FVO:InvalidBounds', ...
-        'Bounds must be finite and satisfy ub > lb in every dimension.');
-end
 end
